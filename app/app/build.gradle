@@ -1,0 +1,95 @@
+plugins {
+    id 'com.android.application'
+}
+
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def signingValue = { String key, String fallback ->
+    localProps.getProperty(key) ?: System.getenv(key) ?: fallback
+}
+
+android {
+    namespace 'com.tyzb.player'
+    compileSdk 35
+
+    signingConfigs {
+        release {
+            storeFile file(signingValue('TYZB_STORE_FILE', 'tyzb.keystore'))
+            storePassword signingValue('TYZB_STORE_PASSWORD', '')
+            keyAlias signingValue('TYZB_KEY_ALIAS', 'tyzb')
+            keyPassword signingValue('TYZB_KEY_PASSWORD',
+                    signingValue('TYZB_STORE_PASSWORD', ''))
+        }
+    }
+
+    defaultConfig {
+        applicationId 'com.tyzb.player'
+        minSdk 24
+        targetSdk 35
+        versionCode 2026120601
+        versionName '2.7.0'
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    flavorDimensions 'device'
+    productFlavors {
+        tv {
+            dimension 'device'
+            buildConfigField 'boolean', 'TV', 'true'
+            versionName '2.7.0'
+            manifestPlaceholders = [appLabel: '体育直播', orientation: 'sensorLandscape']
+        }
+        phone {
+            dimension 'device'
+            applicationIdSuffix '.phone'
+            buildConfigField 'boolean', 'TV', 'false'
+            versionName '2.7.0'
+            manifestPlaceholders = [appLabel: '体育直播', orientation: 'fullSensor']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging false
+        }
+        resources {
+            excludes += ['META-INF/*.version']
+        }
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.5.1'
+    implementation 'androidx.media3:media3-effect:1.5.1'
+    implementation 'androidx.media3:media3-ui:1.5.1'
+    phoneImplementation 'com.googlecode.soundlibs:jlayer:1.0.1.4'
+}

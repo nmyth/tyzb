@@ -1,0 +1,12 @@
+[package]
+name = "tyzb-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", features = ["json", "gzip"] }
