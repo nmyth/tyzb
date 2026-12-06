@@ -92,6 +92,20 @@ app/app/build/outputs/apk/phone/release/app-phone-release.apk
 签名参数不入库：在 `app/local.properties`（已在 `.gitignore`）或环境变量中提供
 `TYZB_STORE_FILE`、`TYZB_STORE_PASSWORD`、`TYZB_KEY_ALIAS`、`TYZB_KEY_PASSWORD`。
 
+## 关于与在线更新
+
+主页右上角「关于」显示版本、包名、内核和更新源；应用启动后每 6 小时静默检查一次
+GitHub Releases，也可以手动点「检查更新」。
+
+发布新版本：
+
+1. 修改 `versionCode`（递增的大整数）与 `versionName`；
+2. 构建 TV / 手机 APK；
+3. 在 `nmyth/tyzb` 创建 Release，tag 使用 `v<versionCode>`；
+4. 上传资产 `tyzb-tv-<versionCode>.apk` 和 `tyzb-phone-<versionCode>.apk`。
+
+应用读取 `releases/latest`，按 TV / 手机选择对应 APK 下载，然后调起系统安装器。
+
 PC 上验证接口与过滤逻辑：
 
 ```powershell

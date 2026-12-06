@@ -1,6 +1,7 @@
 package com.tyzb.player;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
@@ -71,6 +72,7 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
     private HomeAdapter adapter;
     private TextView stateView;
     private TextView statusChip;
+    private boolean updateChecking;
     private LinearLayout chipRow;
     private final List<TextView> chips = new ArrayList<>();
 
@@ -149,6 +151,19 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
 
         header.addView(Ui.flexible(this));
 
+        TextView aboutChip = Ui.text(this, "关于", Mode.TV ? 11 : 10, Ui.ACCENT, false);
+        aboutChip.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
+                Ui.dp(this, 8), Ui.dp(this, 4));
+        aboutChip.setFocusable(true);
+        aboutChip.setClickable(true);
+        aboutChip.setOnClickListener(v -> showAbout());
+        aboutChip.setOnFocusChangeListener((v, has) ->
+                aboutChip.setTextColor(has ? Ui.TEXT : Ui.ACCENT));
+        LinearLayout.LayoutParams aboutLp = Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        aboutLp.rightMargin = Ui.dp(this, 10);
+        header.addView(aboutChip, aboutLp);
+
         statusChip = Ui.text(this, "", Mode.TV ? 11 : 10, Ui.alpha(Ui.MUTED, 0xD0), false);
         statusChip.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         header.addView(statusChip, Ui.lp(
@@ -222,6 +237,72 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(shell);
         grid.post(this::focusFirstIfIdle);
+        ticker.postDelayed(this::autoCheckUpdate, 6_000L);
+    }
+
+    private void autoCheckUpdate() {
+        long last = getSharedPreferences("update", MODE_PRIVATE)
+                .getLong("checked_at", 0);
+        if (System.currentTimeMillis() - last < 6 * 3_600_000L) return;
+        checkUpdate(false);
+    }
+
+    private void checkUpdate(boolean manual) {
+        if (updateChecking) return;
+        updateChecking = true;
+        if (manual) setChip("检查更新…");
+        UpdateManager.check(this, (info, error) -> {
+            updateChecking = false;
+            getSharedPreferences("update", MODE_PRIVATE).edit()
+                    .putLong("checked_at", System.currentTimeMillis()).apply();
+            if (manual) setChip("已更新");
+            if (error != null) {
+                if (manual) toast("检查失败：" + error);
+                return;
+            }
+            if (info == null || info.versionCode <= BuildConfig.VERSION_CODE) {
+                if (manual) toast("已是最新版本");
+                return;
+            }
+            showUpdate(info);
+        });
+    }
+
+    private void showUpdate(UpdateManager.Info info) {
+        String notes = info.notes == null ? "" : info.notes.trim();
+        if (notes.length() > 800) {
+            notes = notes.substring(0, 800) + "…";
+        }
+        String message = "当前版本：" + BuildConfig.VERSION_NAME
+                + " (" + BuildConfig.VERSION_CODE + ")\n"
+                + "最新版本：" + info.tag;
+        if (!notes.isEmpty()) {
+            message += "\n\n" + notes;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本")
+                .setMessage(message)
+                .setPositiveButton("立即更新", (dialog, which) -> {
+                    if (UpdateManager.ensureInstallPermission(this)) {
+                        UpdateManager.downloadAndInstall(this, info);
+                    }
+                })
+                .setNegativeButton("稍后", null)
+                .show();
+    }
+
+    private void showAbout() {
+        String message = "版本：" + BuildConfig.VERSION_NAME
+                + " (" + BuildConfig.VERSION_CODE + ")\n"
+                + "包名：" + getPackageName() + "\n"
+                + "内核：Rust + Media3\n"
+                + "更新源：" + BuildConfig.UPDATE_REPO;
+        new AlertDialog.Builder(this)
+                .setTitle("关于 tyzb")
+                .setMessage(message)
+                .setPositiveButton("检查更新", (dialog, which) -> checkUpdate(true))
+                .setNegativeButton("关闭", null)
+                .show();
     }
 
     private LinearLayout buildChipRow() {
