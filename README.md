@@ -1,4 +1,4 @@
-# 直播（Rust 重写版）
+# 直播
 
 原 WebView 套壳 App 的完整原生重写：**Rust 内核 + 原生 Android 壳（Java + ExoPlayer），全程不使用 WebView**。
 
