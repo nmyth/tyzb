@@ -105,6 +105,7 @@ GitHub Releases，也可以手动点「检查更新」。
 4. 上传资产 `tyzb-tv-<versionCode>.apk` 和 `tyzb-phone-<versionCode>.apk`。
 
 应用读取 `releases/latest`，按 TV / 手机选择对应 APK 下载，然后调起系统安装器。
+下载支持 5 次自动重试和断点续传，读取超时为 90 秒；安装前校验包名与版本号。
 
 PC 上验证接口与过滤逻辑：
 

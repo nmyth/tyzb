@@ -3,6 +3,7 @@ package com.tyzb.player;
 import android.app.Activity;
 import android.app.ProgressDialog;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
@@ -29,6 +30,7 @@ final class UpdateManager {
     private static final String API = "https://api.github.com/repos/";
     private static final String UA = "tyzb-updater";
     private static final Pattern VERSION = Pattern.compile("(\\d{6,})");
+    private static final int DOWNLOAD_ATTEMPTS = 5;
 
     private UpdateManager() {
     }
@@ -163,7 +165,13 @@ final class UpdateManager {
                         }));
                 activity.runOnUiThread(() -> {
                     dialog.dismiss();
-                    install(activity, apk);
+                    try {
+                        verifyApk(activity, apk, info.versionCode);
+                        install(activity, apk);
+                    } catch (Exception e) {
+                        Toast.makeText(activity, "安装包校验失败：" + e.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
                 });
             } catch (Exception e) {
                 Log.w(TAG, "update download failed", e);
@@ -184,35 +192,107 @@ final class UpdateManager {
         }
         File target = new File(dir, "tyzb-" + info.versionCode + ".apk");
         File part = new File(dir, target.getName() + ".part");
-        HttpURLConnection conn = open(info.url);
-        try {
-            int code = conn.getResponseCode();
-            if (code != HttpURLConnection.HTTP_OK) {
-                throw new IOException("HTTP " + code);
-            }
-            long total = conn.getContentLength();
-            if (total <= 0) total = info.size;
-            long done = 0;
-            try (InputStream in = conn.getInputStream();
-                 FileOutputStream out = new FileOutputStream(part)) {
-                byte[] buffer = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buffer)) > 0) {
-                    out.write(buffer, 0, n);
-                    done += n;
-                    int percent = total > 0 ? (int) (done * 100 / total) : 0;
-                    progress.onProgress(percent, done, total);
+        Exception last = null;
+        for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
+            HttpURLConnection conn = open(info.url);
+            try {
+                long startAt = part.length();
+                long expected = info.size > 0 ? info.size : -1;
+                if (expected > 0 && startAt >= expected) {
+                    if (startAt > expected) {
+                        if (!part.delete()) {
+                            throw new IOException("无法清理残留安装包");
+                        }
+                        startAt = 0;
+                    } else {
+                        finishDownload(part, target);
+                        return target;
+                    }
                 }
+                if (startAt > 0) {
+                    conn.setRequestProperty("Range", "bytes=" + startAt + "-");
+                }
+                int code = conn.getResponseCode();
+                boolean append = code == HttpURLConnection.HTTP_PARTIAL && startAt > 0;
+                if (code != HttpURLConnection.HTTP_OK && !append) {
+                    throw new IOException("HTTP " + code);
+                }
+                long total = expected;
+                if (total <= 0) {
+                    long remaining = conn.getContentLength();
+                    total = remaining > 0 ? startAt + remaining : -1;
+                }
+                long done = append ? startAt : 0;
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(part, append)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buffer)) > 0) {
+                        out.write(buffer, 0, n);
+                        done += n;
+                        int percent = total > 0
+                                ? (int) Math.min(100, done * 100 / total) : 0;
+                        progress.onProgress(percent, done, total);
+                    }
+                }
+                if (expected > 0 && part.length() != expected) {
+                    throw new IOException("下载不完整 "
+                            + part.length() + "/" + expected);
+                }
+                if (part.length() <= 0) {
+                    throw new IOException("下载内容为空");
+                }
+                finishDownload(part, target);
+                return target;
+            } catch (Exception e) {
+                last = e;
+                Log.w(TAG, "update download attempt " + attempt + " failed", e);
+                if (attempt < DOWNLOAD_ATTEMPTS) {
+                    try {
+                        Thread.sleep(Math.min(5_000L, 1_000L << (attempt - 1)));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("下载已取消", interrupted);
+                    }
+                }
+            } finally {
+                conn.disconnect();
             }
-            if (part.length() <= 0) {
-                throw new IOException("下载内容为空");
-            }
-            if (!part.renameTo(target)) {
-                throw new IOException("保存安装包失败");
-            }
-            return target;
-        } finally {
-            conn.disconnect();
+        }
+        throw new IOException("下载失败，请检查网络后重试", last);
+    }
+
+    private static void finishDownload(File part, File target) throws IOException {
+        if (part.renameTo(target)) {
+            return;
+        }
+        if (target.exists() && target.delete() && part.renameTo(target)) {
+            return;
+        }
+        throw new IOException("保存安装包失败");
+    }
+
+    private static void verifyApk(Activity activity, File apk, int expectedVersion)
+            throws Exception {
+        PackageInfo archive = activity.getPackageManager().getPackageArchiveInfo(
+                apk.getAbsolutePath(), 0);
+        if (archive == null) {
+            throw new IOException("无法读取 APK");
+        }
+        if (!activity.getPackageName().equals(archive.packageName)) {
+            throw new IOException("包名不匹配：" + archive.packageName);
+        }
+        long version = Build.VERSION.SDK_INT >= 28
+                ? archive.getLongVersionCode() : archive.versionCode;
+        if (version != expectedVersion) {
+            throw new IOException("版本号不匹配：" + version);
+        }
+        PackageInfo installed = activity.getPackageManager().getPackageInfo(
+                activity.getPackageName(), 0);
+        long installedVersion = Build.VERSION.SDK_INT >= 28
+                ? installed.getLongVersionCode() : installed.versionCode;
+        if (version <= installedVersion) {
+            throw new IOException("安装包版本未高于当前版本");
         }
     }
 
@@ -233,8 +313,8 @@ final class UpdateManager {
 
     private static HttpURLConnection open(String address) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
-        conn.setConnectTimeout(10_000);
-        conn.setReadTimeout(20_000);
+        conn.setConnectTimeout(20_000);
+        conn.setReadTimeout(90_000);
         conn.setInstanceFollowRedirects(true);
         conn.setRequestProperty("User-Agent", UA);
         conn.setRequestProperty("Accept", "application/vnd.github+json");
