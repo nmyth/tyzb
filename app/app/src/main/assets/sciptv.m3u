@@ -1,4 +1,4 @@
-﻿#EXTM3U
+#EXTM3U
 # 央视频道 (31个)
 #EXTINF:-1 tvg-id="20000502" tvg-name="CCTV-1高清" tvg-logo="" group-title="央视",CCTV-1高清
 http://351.cc.cd:3510/rtp/239.94.0.31:5140?fcc=182.139.234.40:8027&fcc-type=telecom

@@ -222,43 +222,68 @@ pub fn detail_lines(mid: i64) -> Result<Vec<Line>, String> {
     if value.get("mid").and_then(Value::as_i64).unwrap_or(0) == 0 {
         return Ok(Vec::new());
     }
+    Ok(detail_lines_from_value(mid, &value))
+}
+
+fn detail_lines_from_value(mid: i64, value: &Value) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for key in ["line_list", "live_line", "lines"] {
+    // Prefer `live_line`: its labels identify the commentary feed. `lines`
+    // nests the same feeds under `list`, and older responses only populate
+    // this nested form, so both shapes have to be expanded.
+    for key in ["live_line", "line_list", "lines"] {
         let Some(array) = value.get(key).and_then(Value::as_array) else {
             continue;
         };
         for item in array {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("线路")
-                .to_string();
-            let url = item
-                .get("m3u8")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("url").and_then(Value::as_str))
-                .unwrap_or("");
-            if url.is_empty() || is_blue_ray(&name) {
-                continue;
-            }
-            if !seen.insert(url.to_string()) {
-                continue;
-            }
-            let kind = line_kind(&name);
-            lines.push(Line {
-                id: mid.saturating_mul(10).saturating_add(lines.len() as i64),
-                room_id: format!("gua:{mid}"),
-                name: clean_label(&name),
-                url: url.to_string(),
-                category: category_for(kind),
-                category_label: category_label_for(kind).to_string(),
-                heat: 0,
-            });
+            collect_detail_line(mid, item, "线路", &mut lines, &mut seen);
         }
     }
     lines.sort_by_key(|line| line_kind(&line.name));
-    Ok(lines)
+    lines
+}
+
+fn collect_detail_line(
+    mid: i64,
+    item: &Value,
+    fallback_name: &str,
+    lines: &mut Vec<Line>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let item_name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(fallback_name);
+    if is_blue_ray(item_name) {
+        return;
+    }
+    if let Some(nested) = item.get("list").and_then(Value::as_array) {
+        for entry in nested {
+            collect_detail_line(mid, entry, item_name, lines, seen);
+        }
+        return;
+    }
+
+    let url = item
+        .get("m3u8")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("url").and_then(Value::as_str))
+        .unwrap_or("");
+    if url.is_empty() || !seen.insert(url.to_string()) {
+        return;
+    }
+    let name = clean_label(item_name);
+    let kind = line_kind(&name);
+    lines.push(Line {
+        id: mid.saturating_mul(10).saturating_add(lines.len() as i64),
+        room_id: format!("gua:{mid}"),
+        name,
+        url: url.to_string(),
+        category: category_for(kind),
+        category_label: category_label_for(kind).to_string(),
+        heat: 0,
+    });
 }
 
 fn request(url: &str, payload: &str) -> Result<String, String> {
@@ -584,5 +609,47 @@ mod tests {
     fn aes_roundtrip() {
         let text = r#"{"frame":"0","hot":"1","tag":"0","type":"0"}"#;
         assert_eq!(decrypt(&encrypt(text).unwrap()).unwrap(), text);
+    }
+
+    #[test]
+    fn detail_expands_nested_line_groups() {
+        let value = serde_json::json!({
+            "mid": 8509165,
+            "live_line": [
+                {
+                    "name": "中文解说",
+                    "m3u8": "https://gua/zh.m3u8"
+                }
+            ],
+            "lines": [
+                {
+                    "name": "中文线路",
+                    "list": [
+                        {
+                            "name": "中文",
+                            "m3u8": "https://gua/zh.m3u8"
+                        },
+                        {
+                            "name": "高清",
+                            "m3u8": "https://gua/sd.m3u8"
+                        }
+                    ]
+                },
+                {
+                    "name": "海外线路",
+                    "list": [
+                        {
+                            "name": "英文",
+                            "m3u8": "https://gua/en.m3u8"
+                        }
+                    ]
+                }
+            ]
+        });
+        let lines = detail_lines_from_value(8509165, &value);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().any(|line| line.url == "https://gua/zh.m3u8"));
+        assert!(lines.iter().any(|line| line.url == "https://gua/sd.m3u8"));
+        assert!(lines.iter().any(|line| line.url == "https://gua/en.m3u8"));
     }
 }

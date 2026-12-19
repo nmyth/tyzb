@@ -49,6 +49,8 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
     private static final long LIVE_TTL_MS = 60_000;
     private static final long CHANNEL_TTL_MS = 10 * 60_000L;
     private static final long LIVE_TICK_MS = 60_000;
+    private static final long UPDATE_START_DELAY_MS = 3_000L;
+    private static final long UPDATE_CHECK_INTERVAL_MS = 30 * 60_000L;
 
     private final Handler ticker = new Handler(Looper.getMainLooper());
     private final Runnable liveTick = new Runnable() {
@@ -66,21 +68,38 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
             ticker.postDelayed(this, LIVE_TICK_MS);
         }
     };
+    private final Runnable updateTick = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing()) {
+                return;
+            }
+            autoCheckUpdate();
+            ticker.postDelayed(this, LIVE_TICK_MS);
+        }
+    };
 
     private RecyclerView grid;
     private SwipeRefreshLayout swipe;
     private HomeAdapter adapter;
     private TextView stateView;
     private TextView statusChip;
+    private TextView aboutChip;
     private boolean updateChecking;
+    private boolean updateDialogShowing;
+    private boolean resumed;
+    private long updateCheckedAt;
+    private String updatePromptTag = "";
+    private UpdateManager.Info pendingUpdate;
     private LinearLayout chipRow;
     private final List<TextView> chips = new ArrayList<>();
 
-    private static final String[][] FILTERS = {
-            {"热门", "hot"}, {"NBA", "nba"}, {"足球", "1"}, {"篮球", "2"}, {"电视", "tv"},
-    };
+    private static final String[][] FILTERS = BuildConfig.CHANNELS_ONLY
+            ? new String[][]{{"电视", "tv"}}
+            : new String[][]{{"热门", "hot"}, {"NBA", "nba"}, {"足球", "1"}, {"篮球", "2"},
+                    {"电视", "tv"}};
 
-    private String kind = "hot";
+    private String kind = BuildConfig.CHANNELS_ONLY ? "tv" : "hot";
     private int tokenSeq = 0;
     private int detailSeq = 0;
     private boolean loading = false;
@@ -98,16 +117,26 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (!loadedOnce && !loading) {
             reload(false);
         }
         ticker.removeCallbacks(liveTick);
         ticker.postDelayed(liveTick, LIVE_TICK_MS);
+        ticker.removeCallbacks(updateTick);
+        ticker.postDelayed(updateTick, UPDATE_START_DELAY_MS);
+        if (pendingUpdate != null) {
+            UpdateManager.Info info = pendingUpdate;
+            pendingUpdate = null;
+            ticker.postDelayed(() -> showUpdate(info), 500L);
+        }
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
         ticker.removeCallbacks(liveTick);
+        ticker.removeCallbacks(updateTick);
         super.onPause();
     }
 
@@ -151,14 +180,18 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
 
         header.addView(Ui.flexible(this));
 
-        TextView aboutChip = Ui.text(this, "关于", Mode.TV ? 11 : 10, Ui.ACCENT, false);
+        aboutChip = Ui.text(this, "关于", Mode.TV ? 11 : 10, Ui.ACCENT, false);
         aboutChip.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
                 Ui.dp(this, 8), Ui.dp(this, 4));
         aboutChip.setFocusable(true);
+        aboutChip.setFocusableInTouchMode(Mode.TV);
         aboutChip.setClickable(true);
+        aboutChip.setBackground(Glass.pill(this, false, false));
         aboutChip.setOnClickListener(v -> showAbout());
-        aboutChip.setOnFocusChangeListener((v, has) ->
-                aboutChip.setTextColor(has ? Ui.TEXT : Ui.ACCENT));
+        aboutChip.setOnFocusChangeListener((v, has) -> {
+            aboutChip.setTextColor(has ? Ui.TEXT : Ui.ACCENT);
+            aboutChip.setBackground(Glass.pill(this, false, has));
+        });
         LinearLayout.LayoutParams aboutLp = Ui.lp(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         aboutLp.rightMargin = Ui.dp(this, 10);
@@ -237,24 +270,23 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(shell);
         grid.post(this::focusFirstIfIdle);
-        ticker.postDelayed(this::autoCheckUpdate, 6_000L);
     }
 
     private void autoCheckUpdate() {
-        long last = getSharedPreferences("update", MODE_PRIVATE)
-                .getLong("checked_at", 0);
-        if (System.currentTimeMillis() - last < 6 * 3_600_000L) return;
+        long now = SystemClock.elapsedRealtime();
+        if (updateChecking || updateDialogShowing) return;
+        if (updateCheckedAt > 0 && now - updateCheckedAt < UPDATE_CHECK_INTERVAL_MS) return;
+        updateCheckedAt = now;
         checkUpdate(false);
     }
 
     private void checkUpdate(boolean manual) {
         if (updateChecking) return;
         updateChecking = true;
+        updateCheckedAt = SystemClock.elapsedRealtime();
         if (manual) setChip("检查更新…");
         UpdateManager.check(this, (info, error) -> {
             updateChecking = false;
-            getSharedPreferences("update", MODE_PRIVATE).edit()
-                    .putLong("checked_at", System.currentTimeMillis()).apply();
             if (manual) setChip("已更新");
             if (error != null) {
                 if (manual) toast("检查失败：" + error);
@@ -264,11 +296,19 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
                 if (manual) toast("已是最新版本");
                 return;
             }
-            showUpdate(info);
+            if (!manual && info.versionCode <= ignoredUpdateCode()) return;
+            if (!manual && info.tag.equals(updatePromptTag)) return;
+            if (isFinishing() || isDestroyed()) return;
+            if (resumed) {
+                showUpdate(info);
+            } else {
+                pendingUpdate = info;
+            }
         });
     }
 
     private void showUpdate(UpdateManager.Info info) {
+        if (isFinishing() || updateDialogShowing) return;
         String notes = info.notes == null ? "" : info.notes.trim();
         if (notes.length() > 800) {
             notes = notes.substring(0, 800) + "…";
@@ -279,16 +319,38 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
         if (!notes.isEmpty()) {
             message += "\n\n" + notes;
         }
-        new AlertDialog.Builder(this)
+        updatePromptTag = info.tag;
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("发现新版本")
                 .setMessage(message)
-                .setPositiveButton("立即更新", (dialog, which) -> {
+                .setPositiveButton("立即更新", (ignored, which) -> {
                     if (UpdateManager.ensureInstallPermission(this)) {
                         UpdateManager.downloadAndInstall(this, info);
                     }
                 })
-                .setNegativeButton("稍后", null)
-                .show();
+                .setNeutralButton("稍后", null)
+                .setNegativeButton("忽略此版本", (ignored, which) -> ignoreUpdate(info))
+                .create();
+        updateDialogShowing = true;
+        dialog.setOnShowListener(ignored -> {
+            if (Mode.TV) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> updateDialogShowing = false);
+        dialog.show();
+    }
+
+    private int ignoredUpdateCode() {
+        return getSharedPreferences("update", MODE_PRIVATE)
+                .getInt("ignored_version_code", 0);
+    }
+
+    private void ignoreUpdate(UpdateManager.Info info) {
+        getSharedPreferences("update", MODE_PRIVATE).edit()
+                .putInt("ignored_version_code", info.versionCode).apply();
+        updatePromptTag = info.tag;
+        toast("已忽略 " + info.tag + " 的更新提示");
     }
 
     private void showAbout() {
@@ -671,10 +733,22 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
     public boolean dispatchKeyEvent(KeyEvent event) {
         // On TV, UP from the first card row should land on the active filter chip
         // instead of whatever happens to be geometrically closest.
-        if (event.getAction() == KeyEvent.ACTION_DOWN
-                && event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP
+        if (Mode.TV
+                && event.getAction() == KeyEvent.ACTION_DOWN
                 && chipRow != null && chipRow.getVisibility() == View.VISIBLE) {
             View focused = getCurrentFocus();
+            if (aboutChip != null && focused == aboutChip) {
+                if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    focusActiveChip();
+                    return true;
+                }
+                if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP) {
+                    return true;
+                }
+            }
+            if (event.getKeyCode() != KeyEvent.KEYCODE_DPAD_UP) {
+                return super.dispatchKeyEvent(event);
+            }
             View card = grid.getFocusedChild();
             // Only ask RecyclerView for a position when the focused view really is
             // one of its children; otherwise RecyclerView throws ClassCastException.
@@ -687,9 +761,9 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
                     focusActiveChip();
                     return true;
                 }
-            } else if (focused != null && chips.contains(focused)) {
-                // Already on the top chip row: keep UP inside the app instead of
-                // letting it fall through to system focus/back handling.
+            } else if (aboutChip != null && focused != null && chips.contains(focused)) {
+                // A second UP from the filter row reaches the header's About action.
+                aboutChip.requestFocus();
                 return true;
             }
         }

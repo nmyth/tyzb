@@ -10,8 +10,72 @@ if (localPropsFile.exists()) {
 def signingValue = { String key, String fallback ->
     localProps.getProperty(key) ?: System.getenv(key) ?: fallback
 }
-def appVersionCode = (findProperty('tyzbVersionCode') ?: '2026120603').toInteger()
-def appVersionName = findProperty('tyzbVersionName') ?: '2.8.1'
+def findGitRoot = { File start ->
+    File current = start.canonicalFile
+    while (current != null) {
+        if (new File(current, '.git').exists()) {
+            return current
+        }
+        current = current.parentFile
+    }
+    return start.canonicalFile
+}
+def gitRoot = findGitRoot(rootProject.projectDir)
+def gitExecutable = 'git'
+if (System.getProperty('os.name', '').toLowerCase().contains('windows')) {
+    def gitOnPath = (System.getenv('PATH') ?: '')
+            .tokenize(File.pathSeparator)
+            .collect { new File(it, 'git.exe') }
+            .find { it.isFile() }
+    if (gitOnPath != null) {
+        gitExecutable = gitOnPath.absolutePath
+    }
+}
+def gitOutput = { List<String> arguments ->
+    try {
+        def builder = new ProcessBuilder([gitExecutable] + arguments)
+        builder.directory(gitRoot)
+        builder.redirectErrorStream(true)
+        def pollutedConfig = builder.environment().keySet().findAll {
+            it == 'GIT_CONFIG_COUNT' || it.matches('GIT_CONFIG_(KEY|VALUE)_\\d+')
+        }
+        pollutedConfig.each { builder.environment().remove(it) }
+        def process = builder.start()
+        def output = process.inputStream.getText('UTF-8').trim()
+        return process.waitFor() == 0 ? output : ''
+    } catch (Exception ignored) {
+        return ''
+    }
+}
+def env = System.getenv()
+def rawRun = findProperty('autobuildRun')
+        ?: env['AUTOBUILD_RUN']
+        ?: env['AUTOBUILD_RUN_NUMBER']
+        ?: env['GITHUB_RUN_NUMBER']
+        ?: env['BUILD_NUMBER']
+        ?: gitOutput(['rev-list', '--count', 'HEAD'])
+        ?: '1'
+def buildRun = rawRun.toString().trim().replaceAll('[^0-9A-Za-z._-]', '')
+if (!buildRun) buildRun = '1'
+def runNumber = (buildRun.replaceAll('[^0-9]', '') ?: '1').toLong()
+if (runNumber < 1L) runNumber = 1L
+
+def baseVersionName = findProperty('tyzbBaseVersionName')
+        ?: findProperty('tyzbVersionName')
+        ?: '2.8.5'
+def versionCodeBase = (findProperty('autobuildVersionCodeBase') ?: '2050000000').toLong()
+def generatedVersionCode = versionCodeBase + runNumber
+if (generatedVersionCode > 2100000000L) {
+    throw new GradleException('AutoBuild versionCode exceeds Android limit')
+}
+def appVersionCode = (findProperty('tyzbVersionCode')
+        ?: generatedVersionCode.toString()).toInteger()
+def appVersionName = findProperty('tyzbFullVersionName') ?: baseVersionName
+def tvChannelsAbis = (findProperty('tyzbTvChannelsAbis') ?: 'armeabi-v7a')
+        .toString()
+        .split(',')
+        .collect { it.trim() }
+        .findAll { !it.isEmpty() }
 
 android {
     namespace 'com.tyzb.player'
@@ -34,9 +98,6 @@ android {
         versionCode appVersionCode
         versionName appVersionName
         buildConfigField 'String', 'UPDATE_REPO', '"nmyth/tyzb"'
-        ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
-        }
     }
 
     buildTypes {
@@ -56,15 +117,34 @@ android {
         tv {
             dimension 'device'
             buildConfigField 'boolean', 'TV', 'true'
+            buildConfigField 'boolean', 'CHANNELS_ONLY', 'false'
             versionName appVersionName
             manifestPlaceholders = [appLabel: '体育直播', orientation: 'sensorLandscape']
+            ndk {
+                abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            }
         }
         phone {
             dimension 'device'
             applicationIdSuffix '.phone'
             buildConfigField 'boolean', 'TV', 'false'
+            buildConfigField 'boolean', 'CHANNELS_ONLY', 'false'
             versionName appVersionName
             manifestPlaceholders = [appLabel: '体育直播', orientation: 'fullSensor']
+            ndk {
+                abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            }
+        }
+        tvChannels {
+            dimension 'device'
+            applicationId 'com.tyzb.player'
+            buildConfigField 'boolean', 'TV', 'true'
+            buildConfigField 'boolean', 'CHANNELS_ONLY', 'true'
+            versionName appVersionName
+            manifestPlaceholders = [appLabel: '体育直播', orientation: 'sensorLandscape']
+            ndk {
+                tvChannelsAbis.each { abiFilters it }
+            }
         }
     }
 
@@ -95,4 +175,12 @@ dependencies {
     implementation 'androidx.media3:media3-effect:1.5.1'
     implementation 'androidx.media3:media3-ui:1.5.1'
     phoneImplementation 'com.googlecode.soundlibs:jlayer:1.0.1.4'
+}
+
+tasks.register('printAutoBuildVersion') {
+    doLast {
+        println "buildRun=${buildRun}"
+        println "versionCode=${appVersionCode}"
+        println "versionName=${appVersionName}"
+    }
 }

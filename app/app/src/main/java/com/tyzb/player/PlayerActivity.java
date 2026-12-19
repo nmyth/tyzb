@@ -67,6 +67,10 @@ public class PlayerActivity extends Activity {
     private LinearLayout topBar;
     private TextView topTitle;
     private TextView topLine;
+    private TextView mediaVideoInfo;
+    private TextView mediaAudioInfo;
+    private LinearLayout mediaBadge;
+    private FrameLayout.LayoutParams mediaBadgeLp;
     private LinearLayout osd;
     private View lockOverlay;
     private LinearLayout lockBadge;
@@ -85,6 +89,9 @@ public class PlayerActivity extends Activity {
     private long matchId = 0;
     private boolean highResDirect;
     private volatile int playToken;
+    private Format videoFormat;
+    private Format audioFormat;
+    private String videoDecoderName = "";
     private final List<Channel> channels = new ArrayList<>();
     private int channelIndex = -1;
     private LinearLayout lineBox;
@@ -217,6 +224,7 @@ public class PlayerActivity extends Activity {
         lineLp.topMargin = Ui.dp(this, 4);
         topBar.addView(topTitle);
         topBar.addView(topLine, lineLp);
+
         topBar.setBackground(Glass.chrome(this, 18));
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -224,6 +232,42 @@ public class PlayerActivity extends Activity {
         topLp.leftMargin = Ui.dp(this, Mode.TV ? 22 : 12);
         topLp.topMargin = Ui.dp(this, Mode.TV ? 18 : 10);
         root.addView(topBar, topLp);
+
+        mediaBadge = Ui.column(this);
+        mediaBadge.setBackground(Glass.chrome(this, 999));
+        mediaBadge.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                Ui.dp(this, 14), Ui.dp(this, 8));
+        mediaBadge.setFocusable(false);
+        mediaBadge.setClickable(false);
+
+        LinearLayout primary = Ui.row(this);
+        TextView brand = Ui.text(this, "TYZB", Mode.TV ? 10 : 9, Ui.ACCENT, true);
+        LinearLayout.LayoutParams brandLp = Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brandLp.rightMargin = Ui.dp(this, 8);
+        primary.addView(brand, brandLp);
+        mediaVideoInfo = Ui.text(this, "", Mode.TV ? 11 : 10,
+                Ui.alpha(Ui.TEXT, 0xDC), false);
+        mediaVideoInfo.setMaxWidth(Ui.dp(this, Mode.TV ? 820 : 500));
+        mediaVideoInfo.setLineSpacing(Ui.dp(this, 2), 1f);
+        primary.addView(mediaVideoInfo);
+        mediaBadge.addView(primary, Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        mediaAudioInfo = Ui.text(this, "", Mode.TV ? 10 : 9,
+                Ui.alpha(Ui.TEXT, 0xA8), false);
+        mediaAudioInfo.setMaxWidth(Ui.dp(this, Mode.TV ? 820 : 500));
+        LinearLayout.LayoutParams audioInfoLp = Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        audioInfoLp.topMargin = Ui.dp(this, 4);
+        mediaBadge.addView(mediaAudioInfo, audioInfoLp);
+        mediaBadge.setVisibility(View.GONE);
+        mediaBadgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mediaBadgeLp.gravity = Gravity.BOTTOM | Gravity.END;
+        mediaBadgeLp.rightMargin = Ui.dp(this, Mode.TV ? 22 : 12);
+        mediaBadgeLp.bottomMargin = Ui.dp(this, Mode.TV ? 24 : 14);
+        root.addView(mediaBadge, mediaBadgeLp);
 
         errorView = Ui.text(this, "", 14, Ui.alpha(Ui.TEXT, 0xD0), false);
         errorView.setVisibility(View.GONE);
@@ -417,21 +461,35 @@ public class PlayerActivity extends Activity {
                 runOnUiThread(() -> {
                     if (token != playToken) return;
                     highResDirect = direct;
+                    videoFormat = format;
+                    refreshMediaInfo();
                 });
             }
 
             @Override
             public void onAudioInputFormatChanged(EventTime eventTime, Format format,
                                                   DecoderReuseEvaluation reuse) {
+                final int token = playToken;
                 Log.d("tyzb", "audio " + format.sampleMimeType + " ch=" + format.channelCount
                         + " rate=" + format.sampleRate);
+                runOnUiThread(() -> {
+                    if (token != playToken) return;
+                    audioFormat = format;
+                    refreshMediaInfo();
+                });
             }
 
             @Override
             public void onVideoDecoderInitialized(EventTime eventTime, String decoderName,
                                                   long initializedTimestampMs,
                                                   long initializationDurationMs) {
+                final int token = playToken;
                 Log.d("tyzb", "video decoder=" + decoderName);
+                runOnUiThread(() -> {
+                    if (token != playToken) return;
+                    videoDecoderName = decoderName == null ? "" : decoderName;
+                    refreshMediaInfo();
+                });
             }
 
             @Override
@@ -475,6 +533,7 @@ public class PlayerActivity extends Activity {
         playToken++;
         Models.Line line = lines.get(which);
         highResDirect = looksHighRes(title) || looksHighRes(line.name);
+        resetMediaInfo();
         MediaItem.Builder builder = new MediaItem.Builder().setUri(line.url);
         if (line.url.contains("/live/")) {
             builder.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()
@@ -574,6 +633,10 @@ public class PlayerActivity extends Activity {
         handler.removeCallbacks(hideChromeTask);
         topBar.setVisibility(View.VISIBLE);
         topBar.animate().alpha(1f).setDuration(140).start();
+        if (mediaBadge != null && videoFormat != null) {
+            mediaBadge.setVisibility(View.VISIBLE);
+            mediaBadge.animate().alpha(1f).setDuration(140).start();
+        }
     }
 
     private void scheduleChromeHide(long delayMs) {
@@ -590,6 +653,10 @@ public class PlayerActivity extends Activity {
                         topBar.setVisibility(View.GONE);
                     }
                 }).start();
+        if (mediaBadge != null && mediaBadge.getVisibility() == View.VISIBLE) {
+            mediaBadge.animate().alpha(0f).setDuration(220)
+                    .withEndAction(() -> mediaBadge.setVisibility(View.GONE)).start();
+        }
     }
 
     private void toggleAspect() {
@@ -607,6 +674,7 @@ public class PlayerActivity extends Activity {
         if (locked) return;
         locked = true;
         hideOsd();
+        if (mediaBadge != null) mediaBadge.setVisibility(View.GONE);
         handler.removeCallbacks(hideChromeTask);
         topBar.animate().cancel();
         topBar.setAlpha(0f);
@@ -649,6 +717,51 @@ public class PlayerActivity extends Activity {
         aspectRow.setText("画面比例：" + (fill ? "铺满" : "适应") + "   (OK 切换)");
     }
 
+    private void resetMediaInfo() {
+        videoFormat = null;
+        audioFormat = null;
+        videoDecoderName = "";
+        refreshMediaInfo();
+    }
+
+    private void refreshMediaInfo() {
+        String video = PlaybackInfo.videoLine(videoFormat, videoDecoderName);
+        String audio = PlaybackInfo.audioLine(audioFormat);
+        if (mediaVideoInfo != null) {
+            mediaVideoInfo.setText(video);
+        }
+        if (mediaAudioInfo != null) {
+            mediaAudioInfo.setText(audio);
+            mediaAudioInfo.setVisibility(audio.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+        if (mediaBadge != null) {
+            boolean show = videoFormat != null && topBar != null
+                    && topBar.getVisibility() == View.VISIBLE
+                    && topBar.getAlpha() > 0.05f && !locked;
+            if (show) {
+                mediaBadge.setVisibility(View.VISIBLE);
+                mediaBadge.setAlpha(1f);
+            } else {
+                mediaBadge.setVisibility(View.GONE);
+            }
+        }
+        if (videoFormat != null && topBar != null && !osdVisible && !locked
+                && topBar.getVisibility() == View.VISIBLE) {
+            scheduleChromeHide(4_500);
+        }
+    }
+
+    private void positionMediaBadge(boolean osdOpen) {
+        if (mediaBadgeLp == null) return;
+        int margin = Ui.dp(this, Mode.TV ? 22 : 12);
+        if (osdOpen) {
+            margin += Ui.dp(this, Mode.TV ? 380 : 300)
+                    + Ui.dp(this, Mode.TV ? 16 : 10) + Ui.dp(this, 14);
+        }
+        mediaBadgeLp.rightMargin = margin;
+        if (mediaBadge != null) mediaBadge.setLayoutParams(mediaBadgeLp);
+    }
+
     private void refreshSelection() {
         if (lineHeader != null) {
             lineHeader.setText("当前：" + (index + 1) + "/" + lines.size()
@@ -681,6 +794,7 @@ public class PlayerActivity extends Activity {
         if (locked) return;
         osdVisible = true;
         showTopChrome();
+        positionMediaBadge(true);
         osd.setVisibility(View.VISIBLE);
         osd.setAlpha(0f);
         osd.animate().alpha(1f).setDuration(140).start();
@@ -696,6 +810,7 @@ public class PlayerActivity extends Activity {
     private void hideOsd() {
         if (!osdVisible) return;
         osdVisible = false;
+        positionMediaBadge(false);
         handler.removeCallbacks(hideOsdTask);
         osd.animate().alpha(0f).setDuration(140)
                 .withEndAction(() -> osd.setVisibility(View.GONE)).start();

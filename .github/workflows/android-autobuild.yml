@@ -1,0 +1,152 @@
+name: Android AutoBuild
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 创建 GitHub Release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-autobuild-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: "21"
+  GRADLE_VERSION: "8.9"
+  NDK_VERSION: "27.2.12479018"
+  BUILD_TOOLS_VERSION: "35.0.0"
+  EXPECTED_CERT_SHA256: "829420f6658551e0b7973c922c8e6ff5d149c8a870352618fda29dd8650543dc"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;${BUILD_TOOLS_VERSION}" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target-android"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust core
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o app/app/src/main/jniLibs \
+            build -p tyzb-android --release --locked --target-dir target-android
+
+      - name: Prepare signing keystore
+        env:
+          TYZB_KEYSTORE_BASE64: ${{ secrets.TYZB_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$TYZB_KEYSTORE_BASE64" ]; then
+            echo "缺少仓库 Secret：TYZB_KEYSTORE_BASE64" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$TYZB_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing/tyzb.keystore"
+          echo "TYZB_STORE_FILE=$RUNNER_TEMP/signing/tyzb.keystore" >> "$GITHUB_ENV"
+
+      - name: Build release APKs
+        env:
+          AUTOBUILD_RUN: ${{ github.run_number + 100000 }}
+          TYZB_STORE_PASSWORD: ${{ secrets.TYZB_STORE_PASSWORD }}
+          TYZB_KEY_ALIAS: tyzb
+          TYZB_KEY_PASSWORD: ${{ secrets.TYZB_KEY_PASSWORD }}
+        run: |
+          cd app
+          gradle :app:assembleTvRelease :app:assemblePhoneRelease --console=plain
+
+      - name: Verify APKs and read version
+        id: version
+        run: |
+          metadata_tv="app/app/build/outputs/apk/tv/release/output-metadata.json"
+          metadata_phone="app/app/build/outputs/apk/phone/release/output-metadata.json"
+          code="$(jq -r '.elements[0].versionCode' "$metadata_tv")"
+          name="$(jq -r '.elements[0].versionName' "$metadata_tv")"
+          test "$(jq -r '.elements[0].versionCode' "$metadata_phone")" = "$code"
+
+          cp app/app/build/outputs/apk/tv/release/app-tv-release.apk "tyzb-tv-${code}.apk"
+          cp app/app/build/outputs/apk/phone/release/app-phone-release.apk "tyzb-phone-${code}.apk"
+
+          aapt="$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}/aapt"
+          "$aapt" dump badging "tyzb-tv-${code}.apk" | grep -q "package: name='com.tyzb.player' versionCode='${code}' versionName='${name}'"
+          "$aapt" dump badging "tyzb-phone-${code}.apk" | grep -q "package: name='com.tyzb.player.phone' versionCode='${code}' versionName='${name}'"
+
+          apksigner="$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}/apksigner"
+          "$apksigner" verify --print-certs "tyzb-tv-${code}.apk" > cert-tv.txt
+          "$apksigner" verify --print-certs "tyzb-phone-${code}.apk" > cert-phone.txt
+          grep -q "$EXPECTED_CERT_SHA256" cert-tv.txt
+          grep -q "$EXPECTED_CERT_SHA256" cert-phone.txt
+
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "tag=v$code" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tyzb-android-${{ steps.version.outputs.code }}
+          path: |
+            tyzb-tv-${{ steps.version.outputs.code }}.apk
+            tyzb-phone-${{ steps.version.outputs.code }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          notes="AutoBuild #${{ github.run_number }} · ${{ steps.version.outputs.name }} · ${{ github.sha }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "tyzb-tv-${{ steps.version.outputs.code }}.apk" \
+              "tyzb-phone-${{ steps.version.outputs.code }}.apk" \
+              --clobber
+          else
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              target_args=(--verify-tag)
+            else
+              target_args=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$tag" \
+              "tyzb-tv-${{ steps.version.outputs.code }}.apk" \
+              "tyzb-phone-${{ steps.version.outputs.code }}.apk" \
+              "${target_args[@]}" \
+              --title "体育直播 ${{ steps.version.outputs.name }} ($tag)" \
+              --notes "$notes"
+          fi

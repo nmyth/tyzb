@@ -92,6 +92,33 @@ app/app/build/outputs/apk/phone/release/app-phone-release.apk
 签名参数不入库：在 `app/local.properties`（已在 `.gitignore`）或环境变量中提供
 `TYZB_STORE_FILE`、`TYZB_STORE_PASSWORD`、`TYZB_KEY_ALIAS`、`TYZB_KEY_PASSWORD`。
 
+## GitHub Actions 自动构建
+
+`.github/workflows/android-autobuild.yml` 会在推送到 `main` 后自动：
+
+1. 编译三种 ABI 的 Rust 内核；
+2. 构建并签名 TV / 手机 APK；
+3. 校验包名、版本号和原证书指纹；
+4. 上传 Actions Artifact；
+5. 创建 `v<versionCode>` Release，并上传 `tyzb-tv-*.apk`、`tyzb-phone-*.apk`。
+
+在 GitHub 仓库的 `Settings -> Secrets and variables -> Actions` 添加：
+
+- `TYZB_KEYSTORE_BASE64`：keystore 的 Base64；
+- `TYZB_STORE_PASSWORD`：keystore 密码；
+- `TYZB_KEY_PASSWORD`：key 密码（通常与 keystore 密码相同）。
+
+本地生成 Base64：
+
+```powershell
+[Convert]::ToBase64String(
+  [IO.File]::ReadAllBytes('D:\Documents\ChatGPT\work\tyzb.keystore')
+) | Set-Clipboard
+```
+
+CI 的 `versionCode` 从 `2050100001` 起随 Actions 运行号递增，`versionName` 仍只显示基础版本
+（当前 `2.8.5`）。手动运行 workflow 时可勾选「创建 GitHub Release」。
+
 ## 关于与在线更新
 
 主页右上角「关于」显示版本、包名、内核和更新源；应用启动后每 6 小时静默检查一次

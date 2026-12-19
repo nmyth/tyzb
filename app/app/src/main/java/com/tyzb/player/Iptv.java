@@ -19,18 +19,14 @@ import java.util.concurrent.TimeUnit;
 
 final class Iptv {
     private static final String RAW =
-            "https://raw.githubusercontent.com/nmyth/iptv/"
-                    + "14752609a65b2ddecb066e853a32e5ddec526181/"
+            "https://raw.githubusercontent.com/nmyth/iptv/main/"
                     + "SCiptv%20-%20internet.m3u";
 
-    private static final String[] SOURCES = {
-            "https://ghfast.top/" + RAW,
-            "https://cdn.jsdelivr.net/gh/nmyth/iptv@"
-                    + "14752609a65b2ddecb066e853a32e5ddec526181/"
-                    + "SCiptv%20-%20internet.m3u",
-            "https://ghproxy.net/" + RAW,
-            RAW,
-    };
+    private static final String MIRROR =
+            "https://cdn.jsdelivr.net/gh/nmyth/iptv@main/"
+                    + "SCiptv%20-%20internet.m3u";
+
+    private static final String CACHE_NAME = "iptv-sc-internet-v2.m3u";
 
     private static final String UA =
             "Mozilla/5.0 (Linux; Android 13; Pixel 8) AppleWebKit/537.36 "
@@ -43,7 +39,7 @@ final class Iptv {
 
     /** Disk cache first, then the playlist snapshot bundled in the APK. */
     static String local(Context context) {
-        File file = new File(context.getFilesDir(), "iptv.m3u");
+        File file = new File(context.getFilesDir(), CACHE_NAME);
         if (file.isFile()) {
             try (InputStream in = new FileInputStream(file)) {
                 String text = read(in);
@@ -59,8 +55,8 @@ final class Iptv {
     }
 
     static void save(Context context, String text) {
-        File file = new File(context.getFilesDir(), "iptv.m3u");
-        File tmp = new File(context.getFilesDir(), "iptv.m3u.tmp");
+        File file = new File(context.getFilesDir(), CACHE_NAME);
+        File tmp = new File(context.getFilesDir(), CACHE_NAME + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
@@ -74,8 +70,16 @@ final class Iptv {
 
     /** Race all mirrors so one blocked host cannot stall the refresh. */
     static String fetch() throws IOException {
+        String stamp = Long.toString(System.currentTimeMillis());
+        String raw = RAW + "?t=" + stamp;
+        String[] sources = {
+                "https://ghfast.top/" + raw,
+                MIRROR + "?t=" + stamp,
+                "https://ghproxy.net/" + raw,
+                raw,
+        };
         final BlockingQueue<Object> results = new LinkedBlockingQueue<>();
-        for (String source : SOURCES) {
+        for (String source : sources) {
             Thread thread = new Thread(() -> {
                 try {
                     String text = download(source);
@@ -95,7 +99,7 @@ final class Iptv {
         long started = SystemClock.elapsedRealtime();
         long deadline = started + RACE_TIMEOUT_MS;
         IOException last = null;
-        for (int i = 0; i < SOURCES.length; i++) {
+        for (int i = 0; i < sources.length; i++) {
             long remain = deadline - SystemClock.elapsedRealtime();
             if (remain <= 0) break;
             Object result;
