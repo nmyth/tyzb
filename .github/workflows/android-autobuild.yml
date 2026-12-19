@@ -82,7 +82,6 @@ jobs:
 
       - name: Build release APKs
         env:
-          AUTOBUILD_RUN: ${{ github.run_number + 100000 }}
           TYZB_STORE_PASSWORD: ${{ secrets.TYZB_STORE_PASSWORD }}
           TYZB_KEY_ALIAS: tyzb
           TYZB_KEY_PASSWORD: ${{ secrets.TYZB_KEY_PASSWORD }}

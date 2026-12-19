@@ -63,7 +63,7 @@ if (runNumber < 1L) runNumber = 1L
 def baseVersionName = findProperty('tyzbBaseVersionName')
         ?: findProperty('tyzbVersionName')
         ?: '2.8.5'
-def versionCodeBase = (findProperty('autobuildVersionCodeBase') ?: '2050000000').toLong()
+def versionCodeBase = (findProperty('autobuildVersionCodeBase') ?: '2050100000').toLong()
 def generatedVersionCode = versionCodeBase + runNumber
 if (generatedVersionCode > 2100000000L) {
     throw new GradleException('AutoBuild versionCode exceeds Android limit')
