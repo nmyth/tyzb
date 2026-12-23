@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::filter::{clean_label, format_beijing, is_blue_ray};
@@ -23,8 +23,19 @@ struct Envelope {
     code: i64,
     #[serde(default)]
     message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_data")]
     data: String,
+}
+
+fn deserialize_data<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::String(text) => text,
+        _ => String::new(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -117,23 +128,7 @@ pub fn home(kind: &str) -> Result<HomePayload, String> {
         if !seen.insert(item.mid) {
             continue;
         }
-        let lines: Vec<Line> = item
-            .lines()
-            .filter(|line| !line.url.is_empty() && !is_blue_ray(&line.name))
-            .enumerate()
-            .map(|(index, line)| {
-                let line_kind = line_kind(&line.name);
-                Line {
-                    id: item.mid.saturating_mul(10).saturating_add(index as i64),
-                    room_id: format!("gua:{}", item.mid),
-                    name: clean_label(&line.name),
-                    url: line.url.clone(),
-                    category: category_for(line_kind),
-                    category_label: category_label_for(line_kind).to_string(),
-                    heat: 0,
-                }
-            })
-            .collect();
+        let lines = lines_for_item(&item);
         // The list omits the original-audio feed; the Android shell corrects
         // this count from the detail endpoint when a card becomes visible.
         let line_count = lines.len();
@@ -216,6 +211,25 @@ pub fn detail_raw(mid: i64) -> Result<String, String> {
 /// Detail carries `line_list`, `live_line` and `lines`; the live page can add
 /// commentary feeds that the list endpoint does not return.
 pub fn detail_lines(mid: i64) -> Result<Vec<Line>, String> {
+    match detail_lines_once(mid) {
+        Ok(lines) if !lines.is_empty() => Ok(lines),
+        Ok(_) => list_lines(mid),
+        Err(detail_error) => {
+            let retry_list = detail_error.starts_with("瓜子接口错误")
+                || detail_error.contains("返回空数据");
+            if retry_list {
+                if let Ok(lines) = list_lines(mid) {
+                    if !lines.is_empty() {
+                        return Ok(lines);
+                    }
+                }
+            }
+            Err(detail_error)
+        }
+    }
+}
+
+fn detail_lines_once(mid: i64) -> Result<Vec<Line>, String> {
     let plain = detail_raw(mid)?;
     let value: Value =
         serde_json::from_str(&plain).map_err(|e| format!("瓜子详情解析失败: {e}"))?;
@@ -223,6 +237,37 @@ pub fn detail_lines(mid: i64) -> Result<Vec<Line>, String> {
         return Ok(Vec::new());
     }
     Ok(detail_lines_from_value(mid, &value))
+}
+
+fn list_lines(mid: i64) -> Result<Vec<Line>, String> {
+    let plain = fetch_raw("hot")?;
+    let items: Vec<GuaItem> =
+        serde_json::from_str(&plain).map_err(|e| format!("瓜子赛事解析失败: {e}"))?;
+    let Some(item) = items.into_iter().find(|item| item.mid == mid) else {
+        return Ok(Vec::new());
+    };
+    let mut lines = lines_for_item(&item);
+    lines.sort_by_key(|line| line_kind(&line.name));
+    Ok(lines)
+}
+
+fn lines_for_item(item: &GuaItem) -> Vec<Line> {
+    item.lines()
+        .filter(|line| !line.url.is_empty() && !is_blue_ray(&line.name))
+        .enumerate()
+        .map(|(index, line)| {
+            let kind = line_kind(&line.name);
+            Line {
+                id: item.mid.saturating_mul(10).saturating_add(index as i64),
+                room_id: format!("gua:{}", item.mid),
+                name: clean_label(&line.name),
+                url: line.url.clone(),
+                category: category_for(kind),
+                category_label: category_label_for(kind).to_string(),
+                heat: 0,
+            }
+        })
+        .collect()
 }
 
 fn detail_lines_from_value(mid: i64, value: &Value) -> Vec<Line> {
@@ -293,11 +338,27 @@ fn request(url: &str, payload: &str) -> Result<String, String> {
         .timeout_read(Duration::from_secs(10))
         .user_agent("okhttp/3.12.0")
         .build();
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match request_once(&agent, url, &parameter) {
+            Ok(plain) => return Ok(plain),
+            Err(error) => {
+                last = error;
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn request_once(agent: &ureq::Agent, url: &str, parameter: &str) -> Result<String, String> {
     // The upstream ignores GET for the sports/detail endpoints: it answers
     // with a short "live window" only. The spider always POSTs the encrypted
     // `parameter` as a form field, and only then returns the full schedule
     // (including未开赛) plus all three detail feeds.
-    let response = agent
+    let result = agent
         .post(url)
         .query("parameter", "key")
         .set("content-type", "application/x-www-form-urlencoded")
@@ -305,18 +366,56 @@ fn request(url: &str, payload: &str) -> Result<String, String> {
         .set("user-platform", "null")
         .set("client-channel", "")
         .set("token", "")
-        .send_form(&[("parameter", parameter.as_str())])
-        .map_err(|e| format!("瓜子请求失败: {e}"))?;
-    let envelope: Envelope = response
-        .into_json()
-        .map_err(|e| format!("瓜子响应解析失败: {e}"))?;
+        .send_form(&[("parameter", parameter)]);
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            return Err(http_error(code, &body));
+        }
+        Err(error) => return Err(format!("瓜子请求失败: {error}")),
+    };
+    let text = response
+        .into_string()
+        .map_err(|e| format!("瓜子响应读取失败: {e}"))?;
+    let envelope: Envelope =
+        serde_json::from_str(&text).map_err(|e| format!("瓜子响应解析失败: {e}"))?;
+    decode_envelope(envelope)
+}
+
+fn decode_envelope(envelope: Envelope) -> Result<String, String> {
     if envelope.code != 0 && envelope.code != 200 {
-        return Err(format!(
-            "瓜子接口错误 {}: {}",
-            envelope.code, envelope.message
-        ));
+        let message = envelope.message.trim();
+        return Err(if message.is_empty() {
+            format!("瓜子接口错误 {}", envelope.code)
+        } else {
+            format!("瓜子接口错误 {}: {message}", envelope.code)
+        });
+    }
+    if envelope.data.trim().is_empty() {
+        let message = envelope.message.trim();
+        return Err(if message.is_empty() {
+            "瓜子接口返回空数据".to_string()
+        } else {
+            format!("瓜子接口返回空数据: {message}")
+        });
     }
     decrypt(&envelope.data)
+}
+
+fn http_error(code: u16, body: &str) -> String {
+    if let Ok(envelope) = serde_json::from_str::<Envelope>(body) {
+        return decode_envelope(envelope)
+            .err()
+            .unwrap_or_else(|| format!("瓜子接口 HTTP {code}"));
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        format!("瓜子接口 HTTP {code}")
+    } else {
+        let preview: String = body.chars().take(120).collect();
+        format!("瓜子接口 HTTP {code}: {preview}")
+    }
 }
 
 /// Merge GuaZi into the existing TYZB match groups by team pair.
@@ -609,6 +708,59 @@ mod tests {
     fn aes_roundtrip() {
         let text = r#"{"frame":"0","hot":"1","tag":"0","type":"0"}"#;
         assert_eq!(decrypt(&encrypt(text).unwrap()).unwrap(), text);
+    }
+
+    #[test]
+    fn envelope_accepts_server_error_array_data() {
+        let envelope: Envelope =
+            serde_json::from_str(r#"{"code":500,"name":"","message":"服务器异常","data":[]}"#)
+                .unwrap();
+        assert_eq!(envelope.code, 500);
+        assert!(envelope.data.is_empty());
+        let error = decode_envelope(envelope).unwrap_err();
+        assert!(error.contains("500"));
+        assert!(error.contains("服务器异常"));
+    }
+
+    #[test]
+    fn empty_success_data_is_reported() {
+        let envelope: Envelope =
+            serde_json::from_str(r#"{"code":200,"message":"ok","data":[]}"#).unwrap();
+        assert_eq!(
+            decode_envelope(envelope).unwrap_err(),
+            "瓜子接口返回空数据: ok"
+        );
+    }
+
+    #[test]
+    fn item_lines_skip_blue_ray_and_empty_urls() {
+        let item = GuaItem {
+            mid: 42,
+            line_list: vec![
+                GuaLine {
+                    name: "中文解说".into(),
+                    url: "https://gua/zh.m3u8".into(),
+                },
+                GuaLine {
+                    name: "蓝光".into(),
+                    url: "https://gua/blue.m3u8".into(),
+                },
+                GuaLine {
+                    name: "空".into(),
+                    url: String::new(),
+                },
+            ],
+            live_line: vec![GuaLine {
+                name: "原声".into(),
+                url: "https://gua/en.m3u8".into(),
+            }],
+            ..Default::default()
+        };
+        let lines = lines_for_item(&item);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].name, "中文解说");
+        assert_eq!(lines[1].name, "原声");
+        assert_eq!(lines[0].room_id, "gua:42");
     }
 
     #[test]

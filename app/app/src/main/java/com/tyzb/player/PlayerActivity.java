@@ -42,6 +42,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class PlayerActivity extends Activity {
     static final String EXTRA_TITLE = "title";
@@ -57,6 +59,7 @@ public class PlayerActivity extends Activity {
     private final List<Models.Line> lines = new ArrayList<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<TextView> lineRows = new ArrayList<>();
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     private PlayerView playerView;
     private ExoPlayer player;
@@ -89,6 +92,8 @@ public class PlayerActivity extends Activity {
     private long matchId = 0;
     private boolean highResDirect;
     private volatile int playToken;
+    private boolean lineRefreshing = false;
+    private boolean lineRefreshTried = false;
     private Format videoFormat;
     private Format audioFormat;
     private String videoDecoderName = "";
@@ -108,6 +113,11 @@ public class PlayerActivity extends Activity {
 
     private final Runnable hideOsdTask = this::hideOsd;
     private final Runnable hideChromeTask = this::hideTopChrome;
+    private final Runnable allowLineRefreshTask = () -> {
+        if (player != null && player.getPlaybackState() == Player.STATE_READY) {
+            lineRefreshTried = false;
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -138,6 +148,7 @@ public class PlayerActivity extends Activity {
 
         buildUi();
         buildPlayer();
+        switches = 0;
         start(savedLineIndex(), true);
     }
 
@@ -326,6 +337,10 @@ public class PlayerActivity extends Activity {
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
                     || keyCode == KeyEvent.KEYCODE_UNKNOWN)) {
+                if (errorView != null && errorView.getVisibility() == View.VISIBLE) {
+                    retryFromError();
+                    return true;
+                }
                 showOsd();
                 return true;
             }
@@ -510,6 +525,9 @@ public class PlayerActivity extends Activity {
                     showSpinner(false);
                     hideError();
                     retries = 0;
+                    switches = 0;
+                    handler.removeCallbacks(allowLineRefreshTask);
+                    handler.postDelayed(allowLineRefreshTask, 30_000L);
                     rememberLine(index);
                 }
             }
@@ -525,10 +543,7 @@ public class PlayerActivity extends Activity {
 
     private void start(int which, boolean reset) {
         if (which < 0 || which >= lines.size()) return;
-        if (reset) {
-            retries = 0;
-            switches = 0;
-        }
+        if (reset) retries = 0;
         index = which;
         playToken++;
         Models.Line line = lines.get(which);
@@ -573,6 +588,8 @@ public class PlayerActivity extends Activity {
         lines.clear();
         lines.addAll(channel.lines);
         rebuildLineRows();
+        switches = 0;
+        lineRefreshTried = false;
         Log.d("tyzb", "channel " + (which + 1) + "/" + channels.size() + " " + channel.title);
         Toast.makeText(this, channel.title + "  " + (which + 1) + "/" + channels.size(),
                 Toast.LENGTH_SHORT).show();
@@ -586,15 +603,110 @@ public class PlayerActivity extends Activity {
             retries++;
             showError("信号中断，正在重连 (" + retries + "/2)");
             handler.postDelayed(() -> start(index, false), 1_500L * retries);
-        } else if (lines.size() > 1 && switches < lines.size()) {
+        } else if (lines.size() > 1 && switches < lines.size() - 1) {
             switches++;
             showError(dead ? "该线路已失效，切换中…" : "切换备用线路…");
             handler.postDelayed(() -> start((index + 1) % lines.size(), true), dead ? 350 : 800);
+        } else if (matchId > 0 && !lineRefreshTried) {
+            lineRefreshTried = true;
+            refreshLines(false);
         } else {
-            showError(highResDirect
-                    ? "此设备硬件不支持该 4K/HDR 编码\n请切换高清频道"
-                    : "所有线路暂不可用，按 OK 重试");
+            if (highResDirect) {
+                showError("此设备硬件不支持该 4K/HDR 编码\n请切换高清频道");
+            } else if (matchId > 0) {
+                showError("线路已失效，重新拉取失败\n按 OK 重试");
+            } else {
+                showError("所有线路暂不可用，按 OK 重试");
+            }
         }
+    }
+
+    private void retryFromError() {
+        if (matchId > 0) {
+            lineRefreshTried = false;
+            refreshLines(true);
+            return;
+        }
+        retries = 0;
+        switches = 0;
+        start(index, true);
+    }
+
+    private void refreshLines(boolean manual) {
+        if (matchId <= 0 || lineRefreshing) return;
+        lineRefreshing = true;
+        final long mid = matchId;
+        final String preferred = index >= 0 && index < lines.size()
+                ? lines.get(index).name : "";
+        showError(manual ? "正在重新拉取线路…" : "线路已失效，正在重新拉取…");
+        io.execute(() -> {
+            final List<Models.Line> fresh = new ArrayList<>();
+            String failure = "";
+            try {
+                JSONObject env = new JSONObject(NativeCore.detail(mid));
+                if (env.optBoolean("ok")) {
+                    JSONObject data = env.optJSONObject("data");
+                    JSONArray arr = data == null ? null : data.optJSONArray("lines");
+                    for (int i = 0; arr != null && i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null) continue;
+                        String url = item.optString("url");
+                        if (url.isEmpty()) continue;
+                        Models.Line line = new Models.Line();
+                        line.name = item.optString("name", "线路" + (i + 1));
+                        line.url = url;
+                        fresh.add(line);
+                    }
+                } else {
+                    failure = env.optString("error");
+                }
+            } catch (Exception e) {
+                failure = e.getMessage() == null ? "" : e.getMessage();
+            }
+            final String errorText = failure;
+            runOnUiThread(() -> {
+                lineRefreshing = false;
+                if (isFinishing() || isDestroyed() || mid != matchId) return;
+                if (fresh.isEmpty()) {
+                    Log.w("tyzb", "detail refresh failed mid=" + mid + " " + errorText);
+                    showError("重新拉取线路失败\n按 OK 重试");
+                    return;
+                }
+                int keep = preferredLineIndex(fresh, preferred);
+                lines.clear();
+                lines.addAll(fresh);
+                rebuildLineRows();
+                switches = 0;
+                retries = 0;
+                Log.d("tyzb", "detail refreshed mid=" + mid + " lines=" + fresh.size());
+                showError("线路已刷新，正在连接…");
+                start(keep, true);
+            });
+        });
+    }
+
+    private int preferredLineIndex(List<Models.Line> fresh, String preferred) {
+        if (preferred == null || preferred.isEmpty()) return 0;
+        for (int i = 0; i < fresh.size(); i++) {
+            if (preferred.equals(fresh.get(i).name)) return i;
+        }
+        String preferredKind = lineKindKey(preferred);
+        if (!preferredKind.isEmpty()) {
+            for (int i = 0; i < fresh.size(); i++) {
+                if (preferredKind.equals(lineKindKey(fresh.get(i).name))) return i;
+            }
+        }
+        return 0;
+    }
+
+    private String lineKindKey(String name) {
+        if (name == null) return "";
+        String lower = name.toLowerCase();
+        if (lower.contains("中文") || lower.contains("解说")) return "commentary";
+        if (lower.contains("原声") || lower.contains("英文")
+                || lower.contains("外语") || lower.contains("海外")) return "original";
+        if (lower.contains("直播")) return "live";
+        return "";
     }
 
     /** A 404/410 means the CDN dropped the channel, so retrying it is pointless. */
@@ -611,6 +723,7 @@ public class PlayerActivity extends Activity {
     }
 
     private void selectLine(int which) {
+        switches = 0;
         start(which, true);
         hideOsd();
     }
@@ -896,6 +1009,7 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        io.shutdownNow();
         if (player != null) {
             player.release();
             player = null;

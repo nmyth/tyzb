@@ -18,7 +18,7 @@
 - **无蓝光**：Rust 侧按标签（`蓝光/藍光/BluRay/Blu-ray` 等）过滤线路与回放标题，并清理残留标签文字。
 - **筛选**：`全部 / 热门 / 足球 / 篮球 / 直播中`，对应 `/api/v1/archor?type=...`；「直播中」在本地按状态过滤。
 - **直播 + 录像**：录像详情走 `/api/v1/match/{id}/recordings`，同样过滤蓝光回放。
-- **失败处理**：404/403/410 视为线路失效，直接跳下一条；其它错误重连 2 次后再切线路。
+- **失败处理**：404/403/410 视为线路失效，先尝试其余线路；全部失效后自动重新请求详情接口拉取新线路，重拉失败可按 OK 再次重试。
 - **线路兼容**：媒体请求携带 `Referer`、`Accept`、`Accept-Language: zh-CN` 等浏览器请求头；站点 CDN 会按请求头返回 404，缺失时表现为「某条线路无法播放」。
 - **线路记忆**：播放页 `OK` 呼出线路浮层，选中后按比赛记住该线路，下次进入同一场直接使用。
 - **自动隐藏**：播放页左上角的比赛/线路信息 4.5 秒后淡出，选完线路后 1.2 秒淡出，不再常驻遮挡画面。
@@ -116,8 +116,8 @@ app/app/build/outputs/apk/phone/release/app-phone-release.apk
 ) | Set-Clipboard
 ```
 
-CI 的 `versionCode` 从 `2050100001` 起随 Actions 运行号递增，`versionName` 仍只显示基础版本
-（当前 `2.8.5`）。手动运行 workflow 时可勾选「创建 GitHub Release」。
+CI 的 `versionCode` 从 `2050200001` 起随 Actions 运行号递增，`versionName` 仍只显示基础版本
+（当前 `2.8.6`）。手动运行 workflow 时可勾选「创建 GitHub Release」。
 
 ## 关于与在线更新
 

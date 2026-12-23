@@ -838,6 +838,7 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
                 }
             } catch (Exception ignored) {
             }
+            final boolean detailFresh = lines.length() > 0;
             if (lines.length() == 0) {
                 for (Models.Line line : group.lines) {
                     try {
@@ -852,7 +853,7 @@ public class MainActivity extends Activity implements HomeAdapter.Listener {
             final String json = lines.toString();
             runOnUiThread(() -> {
                 if (token != detailSeq) return;
-                setChip("已更新");
+                setChip(detailFresh ? "已更新" : "使用缓存线路");
                 if (lines.length() == 0) {
                     toast("该场次还未开赛，暂无直播源");
                     return;
